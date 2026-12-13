@@ -19,3 +19,7 @@ criterion = "0.8"
 [[bench]]
 name = "astrie_benchmarks"
 harness = false
+
+[[bench]]
+name = "benchmark"
+harness = false

@@ -10,6 +10,7 @@
         "cargo build": true,
         "cargo run": true,
         "cargo test": true,
-        "git remote": true
+        "git remote": true,
+        "git fetch": true
     }
 }

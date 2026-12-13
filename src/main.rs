@@ -135,7 +135,7 @@ fn main() {
     // Range query with pagination
     let page_size: usize = 10;
     println!("First {} items in range 100-200:", page_size);
-    let range = numeric_trie.range(&100, &200);
+    let range: Vec<(i32, String)> = numeric_trie.range(&100, &200);
     for (key, value) in range.iter().take(page_size) {
         println!("  {} -> {}", key, value);
     }
