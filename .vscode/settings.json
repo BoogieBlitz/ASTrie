@@ -1,0 +1,15 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "cargo clippy": true,
+        "cargo check": true,
+        "cargo fmt": true,
+        "/^bash -c 'VERSION_FILE=\\$\\(tr -d \"\\[:space:\\]\" < VERSION\\); CARGO_VERSION=\\$\\(grep -m1 \"\\^version\" Cargo\\.toml \\| sed -E \"s/version \\*= \\*\\\\\"\\(\\.\\*\\)\\\\\"/\\\\1/\"\\); echo \"VERSION=\\$VERSION_FILE CARGO=\\$CARGO_VERSION\"; test \"\\$VERSION_FILE\" = \"\\$CARGO_VERSION\" && echo MATCH \\|\\| echo MISMATCH'$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "cargo build": true,
+        "cargo run": true,
+        "cargo test": true,
+        "git remote": true
+    }
+}

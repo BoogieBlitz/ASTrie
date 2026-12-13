@@ -30,24 +30,26 @@
 //! - Helper functions maintain the invariants required by the main ASTrie implementation
 //! - Documentation includes examples for internal use
 
-use crate::{BTreeNode, FromBytes, NodeType, SplitInfo, ToBytes, TrieNode, BTREE_MAX_KEYS};
+use crate::{
+    BTreeNode, FromBytes, LockRecoverExt, NodeType, SplitInfo, ToBytes, TrieNode, BTREE_MAX_KEYS,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-/// Helper method to collect range from trie
+/// Helper method to collect range from trie; `bounds` of `None` collects every entry
 pub(crate) fn collect_trie_range<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     node: &TrieNode<K, V>,
-    prefix: Vec<u8>,
-    start: &K,
-    end: &K,
+    prefix: &mut Vec<u8>,
+    bounds: Option<(&K, &K)>,
     result: &mut Vec<(K, V)>,
 ) {
     // If current node has a value, check if it falls within range
     if let Some(value) = &node.value {
         // Try to reconstruct key from prefix bytes
-        if let Some(key) = K::from_bytes(&prefix) {
+        if let Some(key) = K::from_bytes(prefix) {
             // If key is within range, add key-value pair to results
-            if &key >= start && &key <= end {
+            let in_range = bounds.is_none_or(|(start, end)| &key >= start && &key <= end);
+            if in_range {
                 result.push((key, value.clone()));
             }
         }
@@ -56,65 +58,79 @@ pub(crate) fn collect_trie_range<K: Clone + Ord + ToBytes + FromBytes, V: Clone>
     // Iterate through all possible child nodes
     for (byte, child_opt) in node.children.iter().enumerate() {
         if let Some(child) = child_opt {
-            let mut new_prefix: Vec<u8> = prefix.clone();
-            new_prefix.push(byte as u8);
+            // Reuse the same buffer for the whole DFS instead of cloning it per node
+            prefix.push(byte as u8);
 
             // Acquire read lock on child node
-            if let Ok(child_guard) = child.read() {
-                // If child is a trie node, recursively collect range
-                if let NodeType::Trie(child_trie) = &*child_guard {
-                    collect_trie_range(child_trie, new_prefix, start, end, result);
+            let child_guard = child.read_recover();
+            // Recurse into whichever node type the child has converted to
+            match &*child_guard {
+                NodeType::Trie(child_trie) => {
+                    collect_trie_range(child_trie, prefix, bounds, result);
+                }
+                NodeType::BTree(child_btree) => {
+                    collect_btree_range(child_btree, bounds, result);
                 }
             }
+
+            prefix.pop();
         }
     }
 }
 
-/// Helper method to collect range from B+ tree
+/// Helper method to collect range from B+ tree; `bounds` of `None` collects every entry
 pub(crate) fn collect_btree_range<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     node: &BTreeNode<K, V>,
-    start: &K,
-    end: &K,
+    bounds: Option<(&K, &K)>,
     result: &mut Vec<(K, V)>,
 ) {
     if node.is_leaf {
         // Find starting position using binary search
-        let start_idx: usize = match node.keys.binary_search(start) {
-            Ok(idx) => idx,
-            Err(idx) => idx,
+        let start_idx: usize = match bounds {
+            Some((start, _)) => match node.keys.binary_search(start) {
+                Ok(idx) => idx,
+                Err(idx) => idx,
+            },
+            None => 0,
         };
 
         // Collect all values from start_idx until we exceed end key
         for idx in start_idx..node.keys.len() {
-            if &node.keys[idx] > end {
-                break;
+            if let Some((_, end)) = bounds {
+                if &node.keys[idx] > end {
+                    break;
+                }
             }
             result.push((node.keys[idx].clone(), node.values[idx].clone()));
         }
     } else {
         // For internal nodes, find the child that might contain start key
-        let mut current_idx: usize = match node.keys.binary_search(start) {
-            Ok(idx) => idx + 1,
-            Err(idx) => idx,
+        let mut current_idx: usize = match bounds {
+            Some((start, _)) => match node.keys.binary_search(start) {
+                Ok(idx) => idx + 1,
+                Err(idx) => idx,
+            },
+            None => 0,
         };
 
         // Process relevant children until we exceed end key
         while current_idx < node.children.len() {
-            if current_idx > 0 && &node.keys[current_idx - 1] > end {
-                break;
+            if let Some((_, end)) = bounds {
+                if current_idx > 0 && &node.keys[current_idx - 1] > end {
+                    break;
+                }
             }
 
             // Process child node
-            if let Ok(child_guard) = node.children[current_idx].read() {
-                match &*child_guard {
-                    NodeType::BTree(child_btree) => {
-                        // Recursively collect from B+ tree child
-                        collect_btree_range(child_btree, start, end, result);
-                    }
-                    NodeType::Trie(child_trie) => {
-                        // Switch to trie collection for trie child
-                        collect_trie_range(child_trie, Vec::new(), start, end, result);
-                    }
+            let child_guard = node.children[current_idx].read_recover();
+            match &*child_guard {
+                NodeType::BTree(child_btree) => {
+                    // Recursively collect from B+ tree child
+                    collect_btree_range(child_btree, bounds, result);
+                }
+                NodeType::Trie(child_trie) => {
+                    // Switch to trie collection for trie child
+                    collect_trie_range(child_trie, &mut Vec::new(), bounds, result);
                 }
             }
             current_idx += 1;
@@ -125,7 +141,6 @@ pub(crate) fn collect_btree_range<K: Clone + Ord + ToBytes + FromBytes, V: Clone
 /// Helper method to insert a key-value pair into the trie
 pub(crate) fn insert_into_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     root: &mut TrieNode<K, V>,
-    key: &K,
     value: V,
     current_depth: usize,
     key_bytes: &[u8],
@@ -151,10 +166,9 @@ pub(crate) fn insert_into_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 
     // Get mutable reference to child node
     if let Some(child_arc) = &root.children[current_byte] {
-        if let Ok(mut child_lock) = child_arc.write() {
-            if let NodeType::Trie(child_trie) = &mut *child_lock {
-                insert_into_trie(child_trie, key, value, current_depth + 1, key_bytes);
-            }
+        let mut child_lock = child_arc.write_recover();
+        if let NodeType::Trie(child_trie) = &mut *child_lock {
+            insert_into_trie(child_trie, value, current_depth + 1, key_bytes);
         }
     }
 }
@@ -169,10 +183,9 @@ pub(crate) fn collect_leaf_pairs<K: Clone + Ord + ToBytes + FromBytes, V: Clone>
     } else {
         // Recursively collect from all children
         for child in &node.children {
-            if let Ok(child_guard) = child.read() {
-                if let NodeType::BTree(child_btree) = &*child_guard {
-                    collect_leaf_pairs(child_btree, pairs);
-                }
+            let child_guard = child.read_recover();
+            if let NodeType::BTree(child_btree) = &*child_guard {
+                collect_leaf_pairs(child_btree, pairs);
             }
         }
     }
@@ -209,6 +222,7 @@ pub(crate) fn split_btree_node<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         values: Vec::with_capacity(BTREE_MAX_KEYS),
         children: Vec::with_capacity(BTREE_MAX_KEYS + 1),
         is_leaf: node.is_leaf,
+        depth: node.depth,
     };
 
     // For leaf nodes
@@ -263,12 +277,12 @@ pub(crate) fn split_btree_node<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 /// Helper method to collect key-value pairs from trie
 pub(crate) fn collect_pairs<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     node: &TrieNode<K, V>,
-    prefix: Vec<u8>,
+    prefix: &mut Vec<u8>,
     pairs: &mut Vec<(K, V)>,
 ) {
     // If this node has a value, reconstruct the key and add the pair
     if let Some(value) = &node.value {
-        if let Some(key) = K::from_bytes(&prefix) {
+        if let Some(key) = K::from_bytes(prefix) {
             pairs.push((key, value.clone()));
         }
     }
@@ -276,14 +290,14 @@ pub(crate) fn collect_pairs<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     // Recursively traverse all children
     for (byte, child_opt) in node.children.iter().enumerate() {
         if let Some(child) = child_opt {
-            let mut new_prefix = prefix.clone();
-            new_prefix.push(byte as u8);
+            prefix.push(byte as u8);
 
-            if let Ok(guard) = child.read() {
-                if let NodeType::Trie(child_trie) = &*guard {
-                    collect_pairs(child_trie, new_prefix, pairs);
-                }
+            let guard = child.read_recover();
+            if let NodeType::Trie(child_trie) = &*guard {
+                collect_pairs(child_trie, prefix, pairs);
             }
+
+            prefix.pop();
         }
     }
 }
@@ -292,11 +306,11 @@ pub(crate) fn collect_pairs<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 pub(crate) fn convert_to_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     btree_node: &BTreeNode<K, V>,
 ) -> NodeType<K, V> {
-    // Create root trie node
+    // Create root trie node at the same depth the B+ tree subtree replaced
     let mut root = TrieNode {
         children: vec![None; 256],
         value: None,
-        depth: 0,
+        depth: btree_node.depth,
         size: AtomicUsize::new(0),
     };
 
@@ -304,7 +318,7 @@ pub(crate) fn convert_to_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     if btree_node.is_leaf {
         for (key, value) in btree_node.keys.iter().zip(btree_node.values.iter()) {
             let key_bytes = key.to_bytes();
-            insert_into_trie(&mut root, key, value.clone(), 0, &key_bytes);
+            insert_into_trie(&mut root, value.clone(), btree_node.depth, &key_bytes);
         }
     } else {
         let mut all_pairs: Vec<(K, V)> = Vec::new();
@@ -313,7 +327,7 @@ pub(crate) fn convert_to_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         // Insert all collected pairs into the trie
         for (key, value) in all_pairs {
             let key_bytes: Vec<u8> = key.to_bytes();
-            insert_into_trie(&mut root, &key, value, 0, &key_bytes);
+            insert_into_trie(&mut root, value, btree_node.depth, &key_bytes);
         }
     }
 
@@ -321,8 +335,13 @@ pub(crate) fn convert_to_trie<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 }
 
 /// Helper method to convert a trie node into a B+ tree
+///
+/// `prefix` is the byte sequence already consumed to reach `trie_node` from the real root
+/// (its length equals `trie_node.depth`); it's needed to reconstruct full keys since
+/// `trie_node`'s own subtree only tracks the remaining suffix bytes.
 pub(crate) fn convert_to_btree<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     trie_node: &TrieNode<K, V>,
+    mut prefix: Vec<u8>,
 ) -> NodeType<K, V> {
     // Create a new B+ tree leaf node
     let mut btree_node = BTreeNode {
@@ -330,12 +349,13 @@ pub(crate) fn convert_to_btree<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         values: Vec::with_capacity(BTREE_MAX_KEYS),
         children: Vec::new(),
         is_leaf: true,
+        depth: trie_node.depth,
     };
 
     let mut pairs: Vec<(K, V)> = Vec::new();
 
     // Collect all key-value pairs from the trie
-    collect_pairs(trie_node, Vec::new(), &mut pairs);
+    collect_pairs(trie_node, &mut prefix, &mut pairs);
 
     // Sort pairs by key
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -353,6 +373,7 @@ pub(crate) fn convert_to_btree<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
             values: Vec::new(),
             children: Vec::new(),
             is_leaf: false,
+            depth: trie_node.depth,
         };
 
         // Split the oversized leaf node
@@ -381,19 +402,16 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     }
 
     let (parent_arc, idx) = path.last().unwrap();
-    let mut parent = parent_arc.write().unwrap();
+    let mut parent = parent_arc.write_recover();
 
     if let NodeType::BTree(parent_node) = &mut *parent {
         // Try to borrow from siblings first
         if *idx > 0 {
             // Handle left sibling
             let can_borrow_left = {
-                if let Ok(left_sibling) = parent_node.children[idx - 1].read() {
-                    if let NodeType::BTree(left) = &*left_sibling {
-                        left.keys.len() > BTREE_MAX_KEYS / 2
-                    } else {
-                        false
-                    }
+                let left_sibling = parent_node.children[idx - 1].read_recover();
+                if let NodeType::BTree(left) = &*left_sibling {
+                    left.keys.len() > BTREE_MAX_KEYS / 2
                 } else {
                     false
                 }
@@ -401,14 +419,13 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 
             if can_borrow_left {
                 // Rotate right
-                if let Ok(mut left_sibling) = parent_node.children[idx - 1].write() {
-                    if let NodeType::BTree(left) = &mut *left_sibling {
-                        node.keys.insert(0, parent_node.keys[idx - 1].clone());
-                        node.values.insert(0, parent_node.values[idx - 1].clone());
-                        parent_node.keys[idx - 1] = left.keys.pop().unwrap();
-                        parent_node.values[idx - 1] = left.values.pop().unwrap();
-                        return;
-                    }
+                let mut left_sibling = parent_node.children[idx - 1].write_recover();
+                if let NodeType::BTree(left) = &mut *left_sibling {
+                    node.keys.insert(0, parent_node.keys[idx - 1].clone());
+                    node.values.insert(0, parent_node.values[idx - 1].clone());
+                    parent_node.keys[idx - 1] = left.keys.pop().unwrap();
+                    parent_node.values[idx - 1] = left.values.pop().unwrap();
+                    return;
                 }
             }
         }
@@ -416,12 +433,9 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         if *idx < parent_node.children.len() - 1 {
             // Handle right sibling
             let can_borrow_right = {
-                if let Ok(right_sibling) = parent_node.children[idx + 1].read() {
-                    if let NodeType::BTree(right) = &*right_sibling {
-                        right.keys.len() > BTREE_MAX_KEYS / 2
-                    } else {
-                        false
-                    }
+                let right_sibling = parent_node.children[idx + 1].read_recover();
+                if let NodeType::BTree(right) = &*right_sibling {
+                    right.keys.len() > BTREE_MAX_KEYS / 2
                 } else {
                     false
                 }
@@ -429,14 +443,13 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
 
             if can_borrow_right {
                 // Rotate left
-                if let Ok(mut right_sibling) = parent_node.children[idx + 1].write() {
-                    if let NodeType::BTree(right) = &mut *right_sibling {
-                        node.keys.push(parent_node.keys[*idx].clone());
-                        node.values.push(parent_node.values[*idx].clone());
-                        parent_node.keys[*idx] = right.keys.remove(0);
-                        parent_node.values[*idx] = right.values.remove(0);
-                        return;
-                    }
+                let mut right_sibling = parent_node.children[idx + 1].write_recover();
+                if let NodeType::BTree(right) = &mut *right_sibling {
+                    node.keys.push(parent_node.keys[*idx].clone());
+                    node.values.push(parent_node.values[*idx].clone());
+                    parent_node.keys[*idx] = right.keys.remove(0);
+                    parent_node.values[*idx] = right.values.remove(0);
+                    return;
                 }
             }
         }
@@ -445,23 +458,21 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         if *idx > 0 {
             // Merge with left sibling
             let merged_node = {
-                if let Ok(left_sibling) = parent_node.children[idx - 1].read() {
-                    if let NodeType::BTree(left) = &*left_sibling {
-                        let mut merged = BTreeNode {
-                            keys: left.keys.clone(),
-                            values: left.values.clone(),
-                            children: left.children.clone(),
-                            is_leaf: left.is_leaf,
-                        };
-                        merged.keys.push(parent_node.keys[idx - 1].clone());
-                        merged.values.push(parent_node.values[idx - 1].clone());
-                        merged.keys.extend(node.keys.iter().cloned());
-                        merged.values.extend(node.values.iter().cloned());
-                        merged.children.extend(node.children.iter().cloned());
-                        Some(merged)
-                    } else {
-                        None
-                    }
+                let left_sibling = parent_node.children[idx - 1].read_recover();
+                if let NodeType::BTree(left) = &*left_sibling {
+                    let mut merged = BTreeNode {
+                        keys: left.keys.clone(),
+                        values: left.values.clone(),
+                        children: left.children.clone(),
+                        is_leaf: left.is_leaf,
+                        depth: left.depth,
+                    };
+                    merged.keys.push(parent_node.keys[idx - 1].clone());
+                    merged.values.push(parent_node.values[idx - 1].clone());
+                    merged.keys.extend(node.keys.iter().cloned());
+                    merged.values.extend(node.values.iter().cloned());
+                    merged.children.extend(node.children.iter().cloned());
+                    Some(merged)
                 } else {
                     None
                 }
@@ -476,23 +487,21 @@ pub fn merge_btree_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
         } else if *idx < parent_node.children.len() - 1 {
             // Merge with right sibling
             let merged_node = {
-                if let Ok(right_sibling) = parent_node.children[idx + 1].read() {
-                    if let NodeType::BTree(right) = &*right_sibling {
-                        let mut merged = BTreeNode {
-                            keys: node.keys.clone(),
-                            values: node.values.clone(),
-                            children: node.children.clone(),
-                            is_leaf: node.is_leaf,
-                        };
-                        merged.keys.push(parent_node.keys[*idx].clone());
-                        merged.values.push(parent_node.values[*idx].clone());
-                        merged.keys.extend(right.keys.iter().cloned());
-                        merged.values.extend(right.values.iter().cloned());
-                        merged.children.extend(right.children.iter().cloned());
-                        Some(merged)
-                    } else {
-                        None
-                    }
+                let right_sibling = parent_node.children[idx + 1].read_recover();
+                if let NodeType::BTree(right) = &*right_sibling {
+                    let mut merged = BTreeNode {
+                        keys: node.keys.clone(),
+                        values: node.values.clone(),
+                        children: node.children.clone(),
+                        is_leaf: node.is_leaf,
+                        depth: node.depth,
+                    };
+                    merged.keys.push(parent_node.keys[*idx].clone());
+                    merged.values.push(parent_node.values[*idx].clone());
+                    merged.keys.extend(right.keys.iter().cloned());
+                    merged.values.extend(right.values.iter().cloned());
+                    merged.children.extend(right.children.iter().cloned());
+                    Some(merged)
                 } else {
                     None
                 }
@@ -513,19 +522,16 @@ pub fn cleanup_empty_trie_nodes<K: Clone + Ord + ToBytes + FromBytes, V: Clone>(
     path: &[(Arc<RwLock<NodeType<K, V>>>, usize)],
 ) {
     for (node_arc, idx) in path.iter().rev() {
-        let mut node = node_arc.write().unwrap();
+        let mut node = node_arc.write_recover();
         if let NodeType::Trie(trie_node) = &mut *node {
-            if trie_node.children[*idx].as_ref().map_or(false, |child| {
-                if let Ok(guard) = child.read() {
-                    match &*guard {
-                        NodeType::Trie(child_trie) => {
-                            child_trie.value.is_none()
-                                && child_trie.children.iter().all(|c| c.is_none())
-                        }
-                        _ => false,
+            if trie_node.children[*idx].as_ref().is_some_and(|child| {
+                let guard = child.read_recover();
+                match &*guard {
+                    NodeType::Trie(child_trie) => {
+                        child_trie.value.is_none()
+                            && child_trie.children.iter().all(|c| c.is_none())
                     }
-                } else {
-                    false
+                    _ => false,
                 }
             }) {
                 trie_node.children[*idx] = None;

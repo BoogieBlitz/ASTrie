@@ -1,4 +1,4 @@
-use astrie::{ASTrie, ToBytes, FromBytes};
+use astrie::{ASTrie, FromBytes, ToBytes};
 use std::time::Instant;
 
 // Custom type for demonstrating complex keys
@@ -33,7 +33,7 @@ fn main() {
     // Example 1: Basic String key usage
     println!("\n=== Example 1: Basic String Keys ===");
     let string_trie = ASTrie::<String, i32>::new();
-    
+
     // Insert operations
     let start: Instant = Instant::now();
     string_trie.insert("apple".to_string(), 1);
@@ -42,14 +42,24 @@ fn main() {
     println!("Inserted 3 items in {:?}", start.elapsed());
 
     // Get operations
-    println!("Value for 'apple': {:?}", string_trie.get(&"apple".to_string()));
-    println!("Value for 'missing': {:?}", string_trie.get(&"missing".to_string()));
+    println!(
+        "Value for 'apple': {:?}",
+        string_trie.get(&"apple".to_string())
+    );
+    println!(
+        "Value for 'missing': {:?}",
+        string_trie.get(&"missing".to_string())
+    );
 
     // Update operation
-    println!("Old value when updating 'apple': {:?}", 
-             string_trie.update(&"apple".to_string(), 10));
-    println!("New value for 'apple': {:?}", 
-             string_trie.get(&"apple".to_string()));
+    println!(
+        "Old value when updating 'apple': {:?}",
+        string_trie.update(&"apple".to_string(), 10)
+    );
+    println!(
+        "New value for 'apple': {:?}",
+        string_trie.get(&"apple".to_string())
+    );
 
     // Range query
     let range: Vec<(String, i32)> = string_trie.range(&"apple".to_string(), &"cherry".to_string());
@@ -59,19 +69,32 @@ fn main() {
     }
 
     // Delete operation
-    println!("Deleted value for 'banana': {:?}", 
-             string_trie.delete(&"banana".to_string()));
-    println!("Try get 'banana' after delete: {:?}", 
-             string_trie.get(&"banana".to_string()));
+    println!(
+        "Deleted value for 'banana': {:?}",
+        string_trie.delete(&"banana".to_string())
+    );
+    println!(
+        "Try get 'banana' after delete: {:?}",
+        string_trie.get(&"banana".to_string())
+    );
 
     // Example 2: Custom type (UserProfile) usage
     println!("\n=== Example 2: Custom Type (UserProfile) ===");
     let user_trie: ASTrie<UserProfile, String> = ASTrie::<UserProfile, String>::new();
 
     // Create some user profiles
-    let user1: UserProfile = UserProfile { id: 1, username: "alice".to_string() };
-    let user2: UserProfile = UserProfile { id: 2, username: "bob".to_string() };
-    let user3: UserProfile = UserProfile { id: 3, username: "charlie".to_string() };
+    let user1: UserProfile = UserProfile {
+        id: 1,
+        username: "alice".to_string(),
+    };
+    let user2: UserProfile = UserProfile {
+        id: 2,
+        username: "bob".to_string(),
+    };
+    let user3: UserProfile = UserProfile {
+        id: 3,
+        username: "charlie".to_string(),
+    };
 
     // Insert users
     user_trie.insert(user1.clone(), "Alice's data".to_string());
@@ -142,12 +165,16 @@ fn main() {
     println!("Unicode key value: {:?}", edge_trie.get(&"🦀".to_string()));
 
     // Update non-existent key
-    println!("Update missing key: {:?}", 
-             edge_trie.update(&"missing".to_string(), 404));
+    println!(
+        "Update missing key: {:?}",
+        edge_trie.update(&"missing".to_string(), 404)
+    );
 
     // Delete non-existent key
-    println!("Delete missing key: {:?}", 
-             edge_trie.delete(&"missing".to_string()));
+    println!(
+        "Delete missing key: {:?}",
+        edge_trie.delete(&"missing".to_string())
+    );
 
     // Empty range query
     let empty_range: Vec<(String, i32)> = edge_trie.range(&"z".to_string(), &"a".to_string());
