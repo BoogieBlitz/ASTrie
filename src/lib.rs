@@ -421,10 +421,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
             // Process the result of node traversal
             // If we have a next node to traverse, update current and continue
             // If we hit a dead end, the key doesn't exist
-            match next_node {
-                Some(next) => current = next,
-                None => return None,
-            }
+            current = next_node?;
         }
     }
 
@@ -713,10 +710,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                 }
             };
 
-            match next_node {
-                Some(next) => current = next,
-                None => return None,
-            }
+            current = next_node?;
         }
     }
 
@@ -761,10 +755,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                 }
             };
 
-            match next_node {
-                Some(next) => current = next,
-                None => return None,
-            }
+            current = next_node?;
         }
 
         // Now delete the key
