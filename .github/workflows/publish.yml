@@ -1,0 +1,46 @@
+name: Publish to crates.io
+
+on:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: ubuntu-latest
+    # Belt-and-suspenders: workflow is already scoped to pushes on main via the trigger above.
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --verbose
+
+      - name: Check VERSION file matches Cargo.toml
+        run: |
+          VERSION_FILE=$(tr -d '[:space:]' < VERSION)
+          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/version *= *"(.*)"/\1/')
+          if [ "$VERSION_FILE" != "$CARGO_VERSION" ]; then
+            echo "VERSION file ($VERSION_FILE) does not match Cargo.toml version ($CARGO_VERSION)"
+            exit 1
+          fi
+          echo "CARGO_VERSION=$CARGO_VERSION" >> "$GITHUB_ENV"
+
+      - name: Skip if this version is already published
+        id: check_published
+        run: |
+          PUBLISHED=$(curl -s "https://crates.io/api/v1/crates/astrie" | \
+            jq -r --arg v "$CARGO_VERSION" '.versions // [] | map(.num) | index($v) != null')
+          echo "already_published=$PUBLISHED" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to crates.io
+        if: steps.check_published.outputs.already_published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked

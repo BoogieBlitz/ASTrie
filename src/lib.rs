@@ -162,11 +162,32 @@
 //!
 //! Contributions are welcome! Please feel free to submit a Pull Request.
 
+// Nested Arc<RwLock<NodeType<K, V>>> types are inherent to this structure's node model
+#![allow(clippy::type_complexity)]
+
 mod utils;
 
 use std::convert::TryInto;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Acquires a lock, recovering the inner guard instead of panicking if the lock was poisoned
+/// by another thread's panic. Keeps the structure usable after an unrelated thread panics.
+pub(crate) trait LockRecoverExt<T> {
+    fn read_recover(&self) -> RwLockReadGuard<'_, T>;
+    fn write_recover(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T> LockRecoverExt<T> for RwLock<T> {
+    fn read_recover(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_recover(&self) -> RwLockWriteGuard<'_, T> {
+        self.write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 // Configuration constants
 
@@ -305,6 +326,8 @@ struct BTreeNode<K: Clone + Ord, V> {
     values: Vec<V>,
     children: Vec<Arc<RwLock<NodeType<K, V>>>>,
     is_leaf: bool,
+    /// Trie depth (bytes already consumed) this subtree replaces; needed to convert back to a trie correctly
+    depth: usize,
 }
 
 /// Main ASTrie data structure
@@ -327,6 +350,16 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
         }
     }
 
+    /// Returns the number of key-value pairs currently stored
+    pub fn len(&self) -> usize {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Returns true if the ASTrie contains no key-value pairs
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Retrieves the value associated with the given key, or None if the key doesn't exist
     pub fn get(&self, key: &K) -> Option<V> {
         // Convert the key to its byte representation for trie traversal
@@ -340,7 +373,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
             // Create a new scope for the read lock to ensure it's released after node processing
             let next_node: Option<Arc<RwLock<NodeType<K, V>>>> = {
                 // Acquire a read lock on the current node
-                let node: RwLockReadGuard<'_, NodeType<K, V>> = current.read().unwrap();
+                let node: RwLockReadGuard<'_, NodeType<K, V>> = current.read_recover();
 
                 match &*node {
                     // If we're at a trie node
@@ -357,10 +390,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                         // Try to get the child node at the current byte's index
                         // If child exists, prepare to traverse to it
                         // If no child exists, the key doesn't exist in the trie
-                        match &trie_node.children[current_byte] {
-                            Some(child) => Some(child.clone()),
-                            None => None,
-                        }
+                        trie_node.children[current_byte].clone()
                     }
 
                     // If we're at a B+ tree node
@@ -391,17 +421,53 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
             // Process the result of node traversal
             // If we have a next node to traverse, update current and continue
             // If we hit a dead end, the key doesn't exist
+            current = next_node?;
+        }
+    }
+
+    /// Returns true if the given key exists, without cloning its value
+    pub fn contains_key(&self, key: &K) -> bool {
+        let key_bytes: Vec<u8> = key.to_bytes();
+        let mut current: Arc<RwLock<NodeType<K, V>>> = self.root.clone();
+
+        loop {
+            let next_node: Option<Arc<RwLock<NodeType<K, V>>>> = {
+                let node: RwLockReadGuard<'_, NodeType<K, V>> = current.read_recover();
+
+                match &*node {
+                    NodeType::Trie(trie_node) => {
+                        if trie_node.depth == key_bytes.len() {
+                            return trie_node.value.is_some();
+                        }
+
+                        let current_byte: usize = key_bytes[trie_node.depth] as usize;
+                        trie_node.children[current_byte].clone()
+                    }
+                    NodeType::BTree(btree_node) => {
+                        if btree_node.is_leaf {
+                            return btree_node.keys.binary_search(key).is_ok();
+                        } else {
+                            let child_idx: usize = match btree_node.keys.binary_search(key) {
+                                Ok(idx) => idx + 1,
+                                Err(idx) => idx,
+                            };
+                            Some(btree_node.children[child_idx].clone())
+                        }
+                    }
+                }
+            };
+
             match next_node {
                 Some(next) => current = next,
-                None => return None,
+                None => return false,
             }
         }
     }
 
     /// Returns all key-value pairs where the key is within the given range [start, end], inclusive
     pub fn range(&self, start: &K, end: &K) -> Vec<(K, V)> {
-        // Initialize empty vector to store range query results
-        let mut result: Vec<(K, V)> = Vec::new();
+        // Initialize result vector, sized against total count to avoid reallocation growth
+        let mut result: Vec<(K, V)> = Vec::with_capacity(self.len());
 
         // Early return if range is invalid (start > end)
         if start > end {
@@ -409,16 +475,21 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
         }
 
         // Start traversal from root
-        let root: RwLockReadGuard<'_, NodeType<K, V>> = self.root.read().unwrap();
+        let root: RwLockReadGuard<'_, NodeType<K, V>> = self.root.read_recover();
         match &*root {
             // If root is trie node, use trie range collection
             NodeType::Trie(trie_node) => {
-                utils::collect_trie_range(trie_node, Vec::new(), start, end, &mut result);
+                utils::collect_trie_range(
+                    trie_node,
+                    &mut Vec::new(),
+                    Some((start, end)),
+                    &mut result,
+                );
             }
 
             // If root is B+ tree node, use B+ tree range collection
             NodeType::BTree(btree_node) => {
-                utils::collect_btree_range(btree_node, start, end, &mut result);
+                utils::collect_btree_range(btree_node, Some((start, end)), &mut result);
             }
         }
 
@@ -426,6 +497,34 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
         // (necessary because trie traversal might collect out of order)
         result.sort_by(|a, b| a.0.cmp(&b.0));
         result
+    }
+
+    /// Returns every key-value pair currently stored, sorted by key
+    pub fn entries(&self) -> Vec<(K, V)> {
+        let mut result: Vec<(K, V)> = Vec::with_capacity(self.len());
+
+        let root: RwLockReadGuard<'_, NodeType<K, V>> = self.root.read_recover();
+        match &*root {
+            NodeType::Trie(trie_node) => {
+                utils::collect_trie_range(trie_node, &mut Vec::new(), None, &mut result);
+            }
+            NodeType::BTree(btree_node) => {
+                utils::collect_btree_range(btree_node, None, &mut result);
+            }
+        }
+
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result
+    }
+
+    /// Returns every key currently stored, sorted
+    pub fn keys(&self) -> Vec<K> {
+        self.entries().into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// Returns every value currently stored, ordered by key
+    pub fn values(&self) -> Vec<V> {
+        self.entries().into_iter().map(|(_, v)| v).collect()
     }
 
     /// Inserts a key-value pair into the ASTrie, returning the previous value if it existed
@@ -439,7 +538,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
             // Create a new scope for the write lock
             let next_node: Arc<RwLock<NodeType<K, V>>> = {
                 // Acquire write lock on current node
-                let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write().unwrap();
+                let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write_recover();
 
                 // Match on the type of node (Trie or BTree)
                 match &mut *node {
@@ -447,8 +546,12 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                     NodeType::Trie(trie_node) => {
                         // Check if we need to convert to B+ tree due to depth
                         if trie_node.depth >= TRIE_DEPTH_THRESHOLD {
-                            // Convert to B+ tree if depth threshold reached
-                            let new_btree: NodeType<K, V> = utils::convert_to_btree(trie_node);
+                            // Any key reaching this node shares this node's depth worth of
+                            // prefix bytes, so the current key supplies the ancestor prefix
+                            // needed to reconstruct full keys when collecting this subtree
+                            let prefix: Vec<u8> = key.to_bytes()[..trie_node.depth].to_vec();
+                            let new_btree: NodeType<K, V> =
+                                utils::convert_to_btree(trie_node, prefix);
                             *node = new_btree;
                             continue; // Retry insertion with new B+ tree node
                         }
@@ -513,6 +616,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                                                         split_info.right_node,
                                                     ],
                                                     is_leaf: false,
+                                                    depth: btree_node.depth,
                                                 };
                                                 *node = NodeType::BTree(new_root);
                                             } else {
@@ -521,7 +625,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                                                 let mut parent: RwLockWriteGuard<
                                                     '_,
                                                     NodeType<K, V>,
-                                                > = parent.write().unwrap();
+                                                > = parent.write_recover();
                                                 if let NodeType::BTree(parent_node) = &mut *parent {
                                                     utils::handle_split(
                                                         parent_node,
@@ -531,7 +635,8 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                                                 }
                                             }
                                         }
-                                    } else if ((btree_node.keys.len() as f32) / (NODE_SIZE as f32))
+                                    } else if ((btree_node.keys.len() as f32)
+                                        / (BTREE_MAX_KEYS as f32))
                                         < BTREE_MIN_OCCUPANCY
                                     {
                                         // Convert back to trie if occupancy is too low
@@ -556,8 +661,10 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
             current = next_node;
         }
 
-        // Update total size and return old value
-        self.size.fetch_add(1, Ordering::Relaxed);
+        // Only count genuinely new keys toward total size; overwrites leave it unchanged
+        if old_value.is_none() {
+            self.size.fetch_add(1, Ordering::Relaxed);
+        }
         old_value
     }
 
@@ -569,7 +676,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
 
         loop {
             let next_node: Option<Arc<RwLock<NodeType<K, V>>>> = {
-                let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write().unwrap();
+                let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write_recover();
                 match &mut *node {
                     NodeType::Trie(trie_node) => {
                         if trie_node.depth == key_bytes.len() {
@@ -578,10 +685,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                         }
 
                         let current_byte = key_bytes[trie_node.depth] as usize;
-                        match &trie_node.children[current_byte] {
-                            Some(child) => Some(child.clone()),
-                            None => None,
-                        }
+                        trie_node.children[current_byte].clone()
                     }
                     NodeType::BTree(btree_node) => {
                         if btree_node.is_leaf {
@@ -606,10 +710,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                 }
             };
 
-            match next_node {
-                Some(next) => current = next,
-                None => return None,
-            }
+            current = next_node?;
         }
     }
 
@@ -623,7 +724,7 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
         // First, find the node containing the key
         loop {
             let next_node: Option<Arc<RwLock<NodeType<K, V>>>> = {
-                let node: RwLockReadGuard<'_, NodeType<K, V>> = current.read().unwrap();
+                let node: RwLockReadGuard<'_, NodeType<K, V>> = current.read_recover();
                 match &*node {
                     NodeType::Trie(trie_node) => {
                         if trie_node.depth == key_bytes.len() {
@@ -654,17 +755,14 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                 }
             };
 
-            match next_node {
-                Some(next) => current = next,
-                None => return None,
-            }
+            current = next_node?;
         }
 
         // Now delete the key
         #[allow(unused_assignments)]
         let mut value_to_return: Option<V> = None;
         {
-            let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write().unwrap();
+            let mut node: RwLockWriteGuard<'_, NodeType<K, V>> = current.write_recover();
             match &mut *node {
                 NodeType::Trie(trie_node) => {
                     value_to_return = trie_node.value.take();
@@ -676,8 +774,8 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                             value_to_return = Some(btree_node.values.remove(idx));
                             btree_node.keys.remove(idx);
 
-                            // Check if we need to merge nodes
-                            if !btree_node.is_leaf && btree_node.keys.len() < BTREE_MAX_KEYS / 4 {
+                            // Check if we need to merge nodes (leaves included, since that's where most data lives)
+                            if btree_node.keys.len() < BTREE_MAX_KEYS / 4 {
                                 utils::merge_btree_nodes(btree_node, &path);
                             }
                         }
@@ -694,6 +792,49 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
         }
 
         value_to_return
+    }
+}
+
+impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> Default for ASTrie<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> std::fmt::Debug for ASTrie<K, V>
+where
+    K: std::fmt::Debug,
+    V: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.entries()).finish()
+    }
+}
+
+impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> IntoIterator for &ASTrie<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries().into_iter()
+    }
+}
+
+impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> FromIterator<(K, V)> for ASTrie<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let trie = ASTrie::new();
+        for (key, value) in iter {
+            trie.insert(key, value);
+        }
+        trie
+    }
+}
+
+impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> Extend<(K, V)> for ASTrie<K, V> {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        for (key, value) in iter {
+            self.insert(key, value);
+        }
     }
 }
 
@@ -725,6 +866,7 @@ mod tests {
             values,
             children: Vec::new(),
             is_leaf,
+            depth: 0,
         }
     }
 
@@ -739,9 +881,8 @@ mod tests {
 
         utils::collect_trie_range(
             &node,
-            Vec::new(),
-            &"a".to_string(),
-            &"c".to_string(),
+            &mut Vec::new(),
+            Some((&"a".to_string(), &"c".to_string())),
             &mut result,
         );
 
@@ -758,7 +899,7 @@ mod tests {
             true,
         );
 
-        utils::collect_btree_range(&node, &1, &4, &mut result);
+        utils::collect_btree_range(&node, Some((&1, &4)), &mut result);
 
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], (1, "one".to_string()));
@@ -772,7 +913,7 @@ mod tests {
         let value: i32 = 42;
         let key_bytes: &[u8] = key.as_bytes();
 
-        utils::insert_into_trie(&mut root, &key, value, 0, key_bytes);
+        utils::insert_into_trie(&mut root, value, 0, key_bytes);
 
         // Verify the insertion
         fn verify_path(
@@ -845,24 +986,28 @@ mod tests {
         let mut parent: BTreeNode<i32, String> = BTreeNode {
             keys: vec![1, 5],
             values: vec!["one".to_string(), "five".to_string()],
+            depth: 0,
             children: vec![
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![0],
                     values: vec!["zero".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![2],
                     values: vec!["two".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![6],
                     values: vec!["six".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
             ],
             is_leaf: false,
@@ -875,6 +1020,7 @@ mod tests {
                 values: vec!["four".to_string()],
                 children: Vec::new(),
                 is_leaf: true,
+                depth: 0,
             })));
 
         // Create split info
@@ -951,6 +1097,7 @@ mod tests {
             ],
             children: Vec::new(),
             is_leaf: true,
+            depth: 0,
         };
 
         let split_info: Option<SplitInfo<i32, String>> = utils::split_btree_node(&mut leaf);
@@ -990,36 +1137,42 @@ mod tests {
                 "30".to_string(),
                 "40".to_string(),
             ],
+            depth: 0,
             children: vec![
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![5],
                     values: vec!["5".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![15],
                     values: vec!["15".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![25],
                     values: vec!["25".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![35],
                     values: vec!["35".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
                 Arc::new(RwLock::new(NodeType::BTree(BTreeNode {
                     keys: vec![45],
                     values: vec!["45".to_string()],
                     children: Vec::new(),
                     is_leaf: true,
+                    depth: 0,
                 }))),
             ],
             is_leaf: false,
@@ -1064,7 +1217,7 @@ mod tests {
         node.children[97] = Some(Arc::new(RwLock::new(NodeType::Trie(child1)))); // 'a'
         node.children[98] = Some(Arc::new(RwLock::new(NodeType::Trie(child2)))); // 'b'
 
-        utils::collect_pairs(&node, Vec::new(), &mut pairs);
+        utils::collect_pairs(&node, &mut Vec::new(), &mut pairs);
 
         assert_eq!(pairs.len(), 3);
     }
@@ -1130,7 +1283,7 @@ mod tests {
         let child: TrieNode<String, i32> = create_test_trie_node(Some(2), 1);
         trie.children[97] = Some(Arc::new(RwLock::new(NodeType::Trie(child))));
 
-        let result: NodeType<String, i32> = utils::convert_to_btree(&trie);
+        let result: NodeType<String, i32> = utils::convert_to_btree(&trie, Vec::new());
 
         match result {
             NodeType::BTree(btree) => {

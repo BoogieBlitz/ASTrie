@@ -1,0 +1,20 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "cargo clippy": true,
+        "cargo check": true,
+        "cargo fmt": true,
+        "/^bash -c 'VERSION_FILE=\\$\\(tr -d \"\\[:space:\\]\" < VERSION\\); CARGO_VERSION=\\$\\(grep -m1 \"\\^version\" Cargo\\.toml \\| sed -E \"s/version \\*= \\*\\\\\"\\(\\.\\*\\)\\\\\"/\\\\1/\"\\); echo \"VERSION=\\$VERSION_FILE CARGO=\\$CARGO_VERSION\"; test \"\\$VERSION_FILE\" = \"\\$CARGO_VERSION\" && echo MATCH \\|\\| echo MISMATCH'$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "cargo build": true,
+        "cargo run": true,
+        "cargo test": true,
+        "git remote": true,
+        "git fetch": true,
+        "/^python3 -c \"\nimport re\npath = 'benches/benchmark\\.rs'\nwith open\\(path\\) as f:\n    content = f\\.read\\(\\)\ncontent = content\\.replace\\('use rand::\\{thread_rng, Rng\\};', 'use rand::Rng;'\\)\ncontent = content\\.replace\\('thread_rng\\(\\)', 'rand::rng\\(\\)'\\)\ncontent = re\\.sub\\(r'\\\\\\.gen_range\\\\\\(', '\\.random_range\\(', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen::<\\(\\[\\^>\\]\\*\\)>\\\\\\(\\\\\\)', r'\\.random::<\\\\1>\\(\\)', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen\\\\\\(\\\\\\)', '\\.random\\(\\)', content\\)\nwith open\\(path, 'w'\\) as f:\n    f\\.write\\(content\\)\nprint\\('done'\\)\n\"\n$/": {
+            "approve": true,
+            "matchCommandLine": true
+        }
+    }
+}

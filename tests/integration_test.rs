@@ -26,6 +26,46 @@ fn test_basic_operations() {
 }
 
 #[test]
+fn test_contains_key_entries_keys_values() {
+    let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
+
+    assert!(!trie.contains_key(&"apple".to_string()));
+    trie.insert("apple".to_string(), 1);
+    trie.insert("banana".to_string(), 2);
+    assert!(trie.contains_key(&"apple".to_string()));
+    assert!(!trie.contains_key(&"cherry".to_string()));
+
+    assert_eq!(
+        trie.entries(),
+        vec![("apple".to_string(), 1), ("banana".to_string(), 2)]
+    );
+    assert_eq!(trie.keys(), vec!["apple".to_string(), "banana".to_string()]);
+    assert_eq!(trie.values(), vec![1, 2]);
+}
+
+#[test]
+fn test_into_iter_from_iter_extend_default() {
+    let source = vec![
+        ("a".to_string(), 1),
+        ("b".to_string(), 2),
+        ("c".to_string(), 3),
+    ];
+
+    let trie: ASTrie<String, i32> = source.iter().cloned().collect();
+    assert_eq!(trie.len(), 3);
+
+    let mut collected: Vec<(String, i32)> = (&trie).into_iter().collect();
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(collected, source);
+
+    let mut extended: ASTrie<String, i32> = ASTrie::default();
+    assert!(extended.is_empty());
+    extended.extend(source);
+    assert_eq!(extended.len(), 3);
+    assert_eq!(extended.get(&"b".to_string()), Some(2));
+}
+
+#[test]
 fn test_overwrite() {
     let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
 
@@ -36,6 +76,34 @@ fn test_overwrite() {
 
     // Verify final value
     assert_eq!(trie.get(&"key".to_string()), Some(3));
+
+    // Overwrites must not inflate the size count
+    assert_eq!(trie.len(), 1);
+}
+
+#[test]
+fn test_len_and_is_empty() {
+    let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
+    assert_eq!(trie.len(), 0);
+    assert!(trie.is_empty());
+
+    trie.insert("a".to_string(), 1);
+    trie.insert("b".to_string(), 2);
+    assert_eq!(trie.len(), 2);
+    assert!(!trie.is_empty());
+
+    // Repeated overwrites of the same key must not change the count
+    for i in 0..5 {
+        trie.insert("a".to_string(), i);
+    }
+    assert_eq!(trie.len(), 2);
+
+    trie.delete(&"a".to_string());
+    assert_eq!(trie.len(), 1);
+
+    trie.delete(&"b".to_string());
+    assert_eq!(trie.len(), 0);
+    assert!(trie.is_empty());
 }
 
 #[test]
@@ -149,10 +217,11 @@ fn test_custom_type() {
     // Test retrieval
     assert_eq!(trie.get(&key1), Some("value1".to_string()));
 
-    // Test range query
+    // Test range query (inclusive range containing both keys)
     let range: Vec<(CustomKey, String)> = trie.range(&key1, &key2);
-    assert_eq!(range.len(), 1);
-    assert_eq!(range[0].1, "value2".to_string());
+    assert_eq!(range.len(), 2);
+    assert_eq!(range[0].1, "value1".to_string());
+    assert_eq!(range[1].1, "value2".to_string());
 }
 
 #[test]
@@ -161,12 +230,12 @@ fn test_trie_to_btree_conversion() {
 
     // Insert enough items to trigger conversion to B+ tree
     for i in 0..1000 {
-        trie.insert(format!("key{:03}", i), i as i32);
+        trie.insert(format!("key{:03}", i), i);
     }
 
     // Verify all items are still accessible
     for i in 0..1000 {
-        assert_eq!(trie.get(&format!("key{:03}", i)), Some(i as i32));
+        assert_eq!(trie.get(&format!("key{:03}", i)), Some(i));
     }
 
     // Test range query after conversion
@@ -264,6 +333,68 @@ fn test_btree_node_merging() {
     for i in (1..900).step_by(2) {
         assert_eq!(trie.get(&i), Some(i.to_string()));
     }
+}
+
+#[test]
+fn test_leaf_merge_after_underflow() {
+    let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
+
+    // 10-byte shared-prefix keys push depth past TRIE_DEPTH_THRESHOLD (8), forcing B+ tree leaves
+    for i in 0..1000 {
+        trie.insert(format!("key{:07}", i), i);
+    }
+    assert_eq!(trie.len(), 1000);
+
+    // Delete almost everything to repeatedly underflow and merge B+ tree leaf nodes
+    for i in 0..950 {
+        assert_eq!(trie.delete(&format!("key{:07}", i)), Some(i));
+    }
+    assert_eq!(trie.len(), 50);
+
+    // Remaining keys must still be reachable despite leaf merging/rebalancing
+    for i in 950..1000 {
+        assert_eq!(trie.get(&format!("key{:07}", i)), Some(i));
+    }
+
+    let range: Vec<(String, i32)> =
+        trie.range(&"key0000950".to_string(), &"key0000999".to_string());
+    assert_eq!(range.len(), 50);
+}
+
+#[test]
+fn test_deep_prefix_conversion_roundtrip() {
+    let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
+
+    // Shared prefix is longer than TRIE_DEPTH_THRESHOLD, so the node that converts to a
+    // B+ tree (and may later convert back to a trie on underflow) sits well below the
+    // real root. Both conversions must preserve that node's true depth.
+    for i in 0..50 {
+        trie.insert(format!("longsharedprefix{:02}", i), i);
+    }
+    assert_eq!(trie.len(), 50);
+
+    for i in 0..50 {
+        assert_eq!(trie.get(&format!("longsharedprefix{:02}", i)), Some(i));
+    }
+
+    let range: Vec<(String, i32)> = trie.range(
+        &"longsharedprefix00".to_string(),
+        &"longsharedprefix49".to_string(),
+    );
+    assert_eq!(range.len(), 50);
+    for (idx, (key, value)) in range.iter().enumerate() {
+        assert_eq!(*key, format!("longsharedprefix{:02}", idx));
+        assert_eq!(*value, idx as i32);
+    }
+
+    // Deleting most keys forces further conversions/merges along the same deep path
+    for i in 0..40 {
+        assert_eq!(trie.delete(&format!("longsharedprefix{:02}", i)), Some(i));
+    }
+    for i in 40..50 {
+        assert_eq!(trie.get(&format!("longsharedprefix{:02}", i)), Some(i));
+    }
+    assert_eq!(trie.len(), 10);
 }
 
 #[test]
