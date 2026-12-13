@@ -29,7 +29,7 @@ fn main() {
     for query in ["rus", "run", "xyz"] {
         let (start, end) = prefix_bounds(query);
         let mut matches = dictionary.range(&start, &end);
-        matches.sort_by(|a, b| b.1.cmp(&a.1)); // most frequent first
+        matches.sort_by_key(|a| std::cmp::Reverse(a.1)); // most frequent first
 
         println!("Suggestions for '{query}':");
         if matches.is_empty() {
