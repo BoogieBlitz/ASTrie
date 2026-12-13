@@ -11,6 +11,10 @@
         "cargo run": true,
         "cargo test": true,
         "git remote": true,
-        "git fetch": true
+        "git fetch": true,
+        "/^python3 -c \"\nimport re\npath = 'benches/benchmark\\.rs'\nwith open\\(path\\) as f:\n    content = f\\.read\\(\\)\ncontent = content\\.replace\\('use rand::\\{thread_rng, Rng\\};', 'use rand::Rng;'\\)\ncontent = content\\.replace\\('thread_rng\\(\\)', 'rand::rng\\(\\)'\\)\ncontent = re\\.sub\\(r'\\\\\\.gen_range\\\\\\(', '\\.random_range\\(', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen::<\\(\\[\\^>\\]\\*\\)>\\\\\\(\\\\\\)', r'\\.random::<\\\\1>\\(\\)', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen\\\\\\(\\\\\\)', '\\.random\\(\\)', content\\)\nwith open\\(path, 'w'\\) as f:\n    f\\.write\\(content\\)\nprint\\('done'\\)\n\"\n$/": {
+            "approve": true,
+            "matchCommandLine": true
+        }
     }
 }
