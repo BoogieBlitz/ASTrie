@@ -2,6 +2,7 @@
 name = "astrie"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.88.0"
 authors = ["BoogieBlitz", "Tapas Das <dlaststark@gmail.com>"]
 description = "High-performance hybrid data structure that combines the benefits of tries and B+ trees to provide efficient key-value storage with adaptive behavior based on data patterns."
 documentation = "https://docs.rs/astrie"
@@ -16,6 +17,7 @@ categories = ["data-structures"]
 [dev-dependencies]
 criterion = "0.8"
 rand = "0.10"
+proptest = "1"
 
 [[bench]]
 name = "astrie_benchmarks"

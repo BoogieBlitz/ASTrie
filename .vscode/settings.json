@@ -15,6 +15,19 @@
         "/^python3 -c \"\nimport re\npath = 'benches/benchmark\\.rs'\nwith open\\(path\\) as f:\n    content = f\\.read\\(\\)\ncontent = content\\.replace\\('use rand::\\{thread_rng, Rng\\};', 'use rand::Rng;'\\)\ncontent = content\\.replace\\('thread_rng\\(\\)', 'rand::rng\\(\\)'\\)\ncontent = re\\.sub\\(r'\\\\\\.gen_range\\\\\\(', '\\.random_range\\(', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen::<\\(\\[\\^>\\]\\*\\)>\\\\\\(\\\\\\)', r'\\.random::<\\\\1>\\(\\)', content\\)\ncontent = re\\.sub\\(r'\\\\\\.gen\\\\\\(\\\\\\)', '\\.random\\(\\)', content\\)\nwith open\\(path, 'w'\\) as f:\n    f\\.write\\(content\\)\nprint\\('done'\\)\n\"\n$/": {
             "approve": true,
             "matchCommandLine": true
-        }
+        },
+        "pip": true,
+        "/^python3 -m pip install --break-system-packages python-docx 2>&1 \\| tail -30$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "mkdir": true,
+        "/^python3 /tmp/validate_docx\\.py$/": {
+            "approve": true,
+            "matchCommandLine": true
+        },
+        "rustc": true,
+        "cargo update": true,
+        "rustup": true
     }
 }

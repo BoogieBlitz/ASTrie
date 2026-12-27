@@ -65,7 +65,7 @@ fn main() {
     let range: Vec<(String, i32)> = string_trie.range(&"apple".to_string(), &"cherry".to_string());
     println!("Range query results (apple to cherry):");
     for (key, value) in range {
-        println!("  {} -> {}", key, value);
+        println!("  {key} -> {value}");
     }
 
     // Delete operation
@@ -121,23 +121,23 @@ fn main() {
     // Bulk insert
     let start: Instant = Instant::now();
     for i in 0..1000 {
-        numeric_trie.insert(i, format!("Value {}", i));
+        numeric_trie.insert(i, format!("Value {i}"));
     }
     println!("Inserted 1000 items in {:?}", start.elapsed());
 
     // Bulk update
     let start: Instant = Instant::now();
     for i in 0..500 {
-        numeric_trie.update(&i, format!("Updated value {}", i));
+        numeric_trie.update(&i, format!("Updated value {i}"));
     }
     println!("Updated 500 items in {:?}", start.elapsed());
 
     // Range query with pagination
     let page_size: usize = 10;
-    println!("First {} items in range 100-200:", page_size);
+    println!("First {page_size} items in range 100-200:");
     let range: Vec<(i32, String)> = numeric_trie.range(&100, &200);
     for (key, value) in range.iter().take(page_size) {
-        println!("  {} -> {}", key, value);
+        println!("  {key} -> {value}");
     }
 
     // Bulk delete

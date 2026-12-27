@@ -680,8 +680,14 @@ impl<K: Clone + Ord + ToBytes + FromBytes, V: Clone> ASTrie<K, V> {
                 match &mut *node {
                     NodeType::Trie(trie_node) => {
                         if trie_node.depth == key_bytes.len() {
-                            // Found the key, update the value
-                            return trie_node.value.replace(new_value);
+                            // A node at this depth can exist purely as a branch point for a
+                            // longer key, with no value of its own; only replace an existing
+                            // entry, don't silently create one for a key that was never inserted.
+                            return if trie_node.value.is_some() {
+                                trie_node.value.replace(new_value)
+                            } else {
+                                None
+                            };
                         }
 
                         let current_byte = key_bytes[trie_node.depth] as usize;

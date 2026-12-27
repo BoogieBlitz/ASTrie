@@ -23,7 +23,7 @@ fn main() {
         &"user:1:email".to_string(),
         "alice@newdomain.com".to_string(),
     );
-    println!("previous email: {:?}", previous);
+    println!("previous email: {previous:?}");
 
     // Range query: all keys for user 1
     let user1_fields = store.range(&"user:1:".to_string(), &"user:1:~".to_string());

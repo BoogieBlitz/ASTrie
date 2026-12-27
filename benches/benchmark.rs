@@ -22,7 +22,7 @@ fn generate_random_string(len: usize) -> String {
 }
 
 fn generate_sequential_string(n: usize) -> String {
-    format!("key{:05}", n) // Reduced padding size
+    format!("key{n:05}") // Reduced padding size
 }
 
 fn bench_insert(c: &mut Criterion) {

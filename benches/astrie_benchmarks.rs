@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;
 
 fn sample_keys(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!("key{:08}", i)).collect()
+    (0..n).map(|i| format!("key{i:08}")).collect()
 }
 
 fn bench_insert(c: &mut Criterion) {

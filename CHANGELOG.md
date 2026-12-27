@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `examples/` folder with runnable scenarios: key-value store, IP routing table,
   autocomplete, concurrent access, and custom key types
+- `rust-version = "1.88.0"` MSRV pin, enforced by a dedicated CI job
+- Differential property tests (`proptest`) comparing `ASTrie` against `BTreeMap` across
+  randomized insert/update/delete/get/contains_key/range sequences
+
+### Fixed
+- `update()` no longer creates a phantom entry when called on a key that doesn't exist but
+  happens to be a byte-prefix of another existing key's still-unconverted trie path (found by
+  the new property tests); it's now a correct no-op per its documented contract
 
 ## [1.0.0] - 2026-12-13
 

@@ -127,7 +127,7 @@ fn test_concurrent_operations() {
     for i in 0..10 {
         let trie_clone = Arc::clone(&trie);
         let handle = thread::spawn(move || {
-            let key = format!("key{}", i);
+            let key = format!("key{i}");
             trie_clone.insert(key, i);
         });
         handles.push(handle);
@@ -140,7 +140,7 @@ fn test_concurrent_operations() {
 
     // Verify all insertions
     for i in 0..10 {
-        let key = format!("key{}", i);
+        let key = format!("key{i}");
         assert_eq!(trie.get(&key), Some(i));
     }
 
@@ -230,12 +230,12 @@ fn test_trie_to_btree_conversion() {
 
     // Insert enough items to trigger conversion to B+ tree
     for i in 0..1000 {
-        trie.insert(format!("key{:03}", i), i);
+        trie.insert(format!("key{i:03}"), i);
     }
 
     // Verify all items are still accessible
     for i in 0..1000 {
-        assert_eq!(trie.get(&format!("key{:03}", i)), Some(i));
+        assert_eq!(trie.get(&format!("key{i:03}")), Some(i));
     }
 
     // Test range query after conversion
@@ -257,6 +257,19 @@ fn test_update() {
 
     // Test update non-existent key
     assert_eq!(trie.update(&"key3".to_string(), 3), None);
+}
+
+#[test]
+fn test_update_nonexistent_prefix_of_existing_key_is_noop() {
+    // "c" is never inserted, but "caa" needs it as an intermediate trie branch node.
+    // update() must not create a phantom entry for "c".
+    let trie: ASTrie<String, i32> = ASTrie::<String, i32>::new();
+    trie.insert("caa".to_string(), 0);
+
+    assert_eq!(trie.update(&"c".to_string(), 0), None);
+    assert_eq!(trie.get(&"c".to_string()), None);
+    assert_eq!(trie.len(), 1);
+    assert_eq!(trie.entries(), vec![("caa".to_string(), 0)]);
 }
 
 #[test]
@@ -286,20 +299,20 @@ fn test_concurrent_update_delete() {
 
     // Insert initial values
     for i in 0..100 {
-        trie.insert(format!("key{}", i), i);
+        trie.insert(format!("key{i}"), i);
     }
 
     let trie_clone: Arc<ASTrie<String, i32>> = Arc::clone(&trie);
     let update_thread = thread::spawn(move || {
         for i in 0..50 {
-            trie_clone.update(&format!("key{}", i), i * 10);
+            trie_clone.update(&format!("key{i}"), i * 10);
         }
     });
 
     let trie_clone: Arc<ASTrie<String, i32>> = Arc::clone(&trie);
     let delete_thread = thread::spawn(move || {
         for i in 50..100 {
-            trie_clone.delete(&format!("key{}", i));
+            trie_clone.delete(&format!("key{i}"));
         }
     });
 
@@ -308,10 +321,10 @@ fn test_concurrent_update_delete() {
 
     // Verify results
     for i in 0..50 {
-        assert_eq!(trie.get(&format!("key{}", i)), Some(i * 10));
+        assert_eq!(trie.get(&format!("key{i}")), Some(i * 10));
     }
     for i in 50..100 {
-        assert_eq!(trie.get(&format!("key{}", i)), None);
+        assert_eq!(trie.get(&format!("key{i}")), None);
     }
 }
 
@@ -341,19 +354,19 @@ fn test_leaf_merge_after_underflow() {
 
     // 10-byte shared-prefix keys push depth past TRIE_DEPTH_THRESHOLD (8), forcing B+ tree leaves
     for i in 0..1000 {
-        trie.insert(format!("key{:07}", i), i);
+        trie.insert(format!("key{i:07}"), i);
     }
     assert_eq!(trie.len(), 1000);
 
     // Delete almost everything to repeatedly underflow and merge B+ tree leaf nodes
     for i in 0..950 {
-        assert_eq!(trie.delete(&format!("key{:07}", i)), Some(i));
+        assert_eq!(trie.delete(&format!("key{i:07}")), Some(i));
     }
     assert_eq!(trie.len(), 50);
 
     // Remaining keys must still be reachable despite leaf merging/rebalancing
     for i in 950..1000 {
-        assert_eq!(trie.get(&format!("key{:07}", i)), Some(i));
+        assert_eq!(trie.get(&format!("key{i:07}")), Some(i));
     }
 
     let range: Vec<(String, i32)> =
@@ -369,12 +382,12 @@ fn test_deep_prefix_conversion_roundtrip() {
     // B+ tree (and may later convert back to a trie on underflow) sits well below the
     // real root. Both conversions must preserve that node's true depth.
     for i in 0..50 {
-        trie.insert(format!("longsharedprefix{:02}", i), i);
+        trie.insert(format!("longsharedprefix{i:02}"), i);
     }
     assert_eq!(trie.len(), 50);
 
     for i in 0..50 {
-        assert_eq!(trie.get(&format!("longsharedprefix{:02}", i)), Some(i));
+        assert_eq!(trie.get(&format!("longsharedprefix{i:02}")), Some(i));
     }
 
     let range: Vec<(String, i32)> = trie.range(
@@ -383,16 +396,16 @@ fn test_deep_prefix_conversion_roundtrip() {
     );
     assert_eq!(range.len(), 50);
     for (idx, (key, value)) in range.iter().enumerate() {
-        assert_eq!(*key, format!("longsharedprefix{:02}", idx));
+        assert_eq!(*key, format!("longsharedprefix{idx:02}"));
         assert_eq!(*value, idx as i32);
     }
 
     // Deleting most keys forces further conversions/merges along the same deep path
     for i in 0..40 {
-        assert_eq!(trie.delete(&format!("longsharedprefix{:02}", i)), Some(i));
+        assert_eq!(trie.delete(&format!("longsharedprefix{i:02}")), Some(i));
     }
     for i in 40..50 {
-        assert_eq!(trie.get(&format!("longsharedprefix{:02}", i)), Some(i));
+        assert_eq!(trie.get(&format!("longsharedprefix{i:02}")), Some(i));
     }
     assert_eq!(trie.len(), 10);
 }

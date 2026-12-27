@@ -1,0 +1,67 @@
+Phase 0 — Safety net (do before touching anything else)
+Goal: make it safe to refactor aggressively in later phases.
+
+Add proptest/quickcheck-based differential tests: random sequences of insert/update/delete/range compared against a reference BTreeMap, run in CI.
+Pin an MSRV (rust-version in Cargo.toml) and add it to the CI matrix.
+Exit criteria: fuzz harness runs in CI and passes on current main.
+
+
+Phase 1 — Foundational correctness fix
+Goal: close the one known structural gap before building more features on top of it.
+
+Store the original key alongside the value in TrieNode (instead of reconstructing it from accumulated path bytes).
+Remove the now-unnecessary BTreeNode.depth ancestor-prefix bookkeeping this simplifies away.
+Re-run the full adaptive-conversion regression suite (test_deep_prefix_conversion_roundtrip, test_leaf_merge_after_underflow, etc.) plus the Phase 0 fuzz harness.
+Exit criteria: range()/entries() are correct for every node-conversion combination; fuzz harness finds nothing new.
+
+
+Phase 2 — Low-risk API ergonomics
+Goal: quick, independent wins with no architectural dependencies.
+
+Borrow-based lookups (get<Q>, contains_key<Q>, update<Q>, delete<Q> where K: Borrow<Q>).
+clear().
+first_key_value() / last_key_value().
+Configurable thresholds at construction (Config struct / ASTrie::with_config(...)), since later phases (prefix search tuning, metrics) benefit from this existing.
+Exit criteria: new methods tested in isolation; no change to existing public API behavior.
+
+
+Phase 3 — Core capability additions
+Goal: the headline new features, now safe to build on Phase 1's corrected key storage.
+
+starts_with(prefix) -> Vec<(K, V)> (first-class prefix search, replacing the manual-bounds trick used in the autocomplete example).
+Streaming Iterator-based range/entries (avoid eager Vec collection for large results).
+Batch operations: insert_many/delete_many that acquire parent/path locks once per subtree instead of re-traversing from root per key.
+Exit criteria: benchmarks show batch ops and streaming iteration measurably outperform the naive per-key equivalents.
+
+
+Phase 4 — Observability and persistence
+Goal: make the adaptive behavior inspectable and the data durable.
+
+Metrics/introspection: trie-depth vs. B+-tree node ratio, node counts, memory estimate — used to empirically justify (or retune) TRIE_DEPTH_THRESHOLD/BTREE_MIN_OCCUPANCY defaults from Phase 2's Config.
+serde support behind a feature flag, keeping the default build zero-dep.
+Exit criteria: metrics API documented with example output; serde round-trip tested for both trie-heavy and B+tree-heavy structures.
+
+
+Phase 5 — Performance/memory architecture
+Goal: the biggest, riskiest structural change, done last once everything above is stable and fuzz-tested.
+
+Sparse/radix-compressed trie node representation, replacing the fixed 256-slot Vec per node.
+Bulk/sorted construction (from_sorted_iter) to build a balanced structure directly instead of via repeated single-key inserts.
+Exit criteria: memory benchmarks show reduced footprint for sparse key spaces; fuzz harness and all existing tests still pass unmodified (behavior-preserving refactor).
+
+
+Phase 6 — Developer experience / ecosystem
+Goal: lower the barrier to adopting custom key types, now that the core is stable.
+
+#[derive(AstrieKey)] proc-macro crate (optional dependency) to eliminate hand-written ToBytes/FromBytes boilerplate.
+Optional debug-dump/visualization (e.g. Graphviz export) for inspecting trie/B+tree structure during development.
+Exit criteria: custom_key_type.rs rewritten to use the derive macro as the primary path, with the manual impl kept as a documented fallback.
+
+
+Phase 7 — Forward-looking (only pursue with demonstrated demand)
+Async variant behind a tokio-gated feature.
+no_std + alloc-only support.
+Snapshot/versioned reads for consistent iteration under concurrent writers.
+
+
+Each phase assumes the previous one's exit criteria are green before starting — in particular, Phase 0's fuzz harness should stay in CI permanently and gate every subsequent phase, since this session's history shows how easily the adaptive-conversion logic hides subtle bugs that unit tests alone didn't catch.
